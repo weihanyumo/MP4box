@@ -8,9 +8,10 @@ from threading import Event
 import re
 import struct
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from fractions import Fraction
 from typing import Optional
 from urllib.parse import urlparse
 import tkinter as tk
@@ -508,14 +509,15 @@ def frame_pixels(av, frame, width, height):
     return "video", f"视频画面 · {frame.width} × {frame.height} · {frame.format.name}", ppm
 
 
-def decode_sample(source, stamp, changes, frame, width, height, stop):
+def decode_frames(source, stamp, changes, frame, width, height, stop):
+    """定位目标样本，之后按显示顺序继续输出，调用方用 send 传入本次取消信号。"""
     try:
         import av
     except ImportError as error:
         raise RuntimeError("画面和波形需要 PyAV，请运行 python -m pip install av 后重新打开。") from error
     # 先从目标前的关键帧开始。若容器索引让 seek 越过目标，再从头确认。
-    seconds = frame.dts / frame.timescale if frame.dts and frame.timescale else 0
-    for seek in ([True, False] if seconds > 1 else [False]):
+    seconds = Fraction(frame.dts, frame.timescale) if frame.dts and frame.timescale else 0
+    for try_seek in (True, False):
         if stop.is_set():
             return None
         with closing(MediaReader(source, stamp, changes, stop)) as reader:
@@ -523,20 +525,26 @@ def decode_sample(source, stamp, changes, frame, width, height, stop):
                 stream = next((s for s in movie.streams if s.id == frame.track_id), None)
                 if stream is None or stream.type not in ("audio", "video"):
                     raise ValueError("找不到对应的音视频轨道。独立分片请与初始化段一起打开。")
+                # 视频直接回退到目标 DTS 前的关键帧，音频保留一秒预解码。
+                start = seconds if stream.type == "video" else seconds - 1
+                seek = try_seek and start > 0
                 if seek:
                     try:
-                        movie.seek(int((seconds - 1) / stream.time_base), stream=stream, backward=True)
+                        movie.seek(int(start / stream.time_base), stream=stream, backward=True)
                     except (ValueError, OSError):
                         continue
                 codec = stream.codec_context
                 if codec is None:
                     raise ValueError("此编码没有可用的解码器。")
+                if stream.type == "video":
+                    codec.thread_count = min(8, os.cpu_count() or 1)
+                    codec.thread_type = "AUTO"
                 # 利用解码器传递源 packet 的文件位置，B 帧重排后仍能精确匹配。
                 use_opaque = hasattr(codec, "copy_opaque")
                 if use_opaque:
                     codec.copy_opaque = True
                 target_pts = None
-                found = False
+                found = matched = False
                 for packet in movie.demux(stream):
                     if stop.is_set():
                         return None
@@ -549,14 +557,100 @@ def decode_sample(source, stamp, changes, frame, width, height, stop):
                         if stop.is_set():
                             return None
                         origin = getattr(decoded, "opaque", None)
-                        if ((origin is not None and origin == frame.offset) or
-                                (origin is None and target_pts is not None and decoded.pts == target_pts)):
-                            if decoded.is_corrupt:
-                                raise ValueError("解码器报告帧已损坏，请检查样本字节。")
-                            return frame_pixels(av, decoded, width, height)
+                        if not matched:
+                            matched = (origin == frame.offset if origin is not None else
+                                       target_pts is not None and decoded.pts == target_pts)
+                            if not matched:
+                                continue
+                        if decoded.is_corrupt:
+                            raise ValueError("解码器报告帧已损坏，请检查样本字节。")
+                        stop = yield origin, frame_pixels(av, decoded, width, height)
+                        reader.stop = stop
                     if seek and not found and packet.pos is not None and packet.pos > frame.offset:
                         break
+                if matched:
+                    return
+                if not seek:
+                    break
     raise ValueError("未能匹配该样本的解码输出，仍可在 Hex 页查看原始内容。")
+
+
+class PreviewDecoder:
+    """单个预览线程独占解码器，连续切帧时复用解码进度。"""
+    MAX_ADVANCE = 8
+
+    def __init__(self, source, stamp):
+        self.source, self.stamp = source, stamp
+        self.frames = self.last = None
+        self.cache = OrderedDict()
+        self.changes = self.size = None
+
+    def close(self):
+        self.close_frames()
+        self.cache.clear()
+        self.changes = self.size = None
+
+    def close_frames(self):
+        if self.frames is not None:
+            self.frames.close()
+            self.frames = self.last = None
+
+    def decode(self, changes, frame, width, height, stop):
+        if stop.is_set():
+            return
+        if self.stamp is not None and file_stamp(os.stat(self.source)) != self.stamp:
+            self.close()
+            raise OSError("源文件已改变，请重新打开。")
+        if self.changes is not changes or self.size != (width, height):
+            self.close()
+            self.changes, self.size = changes, (width, height)
+
+        key = (frame.track_id, frame.offset)
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+
+        # B 帧的文件位置与显示顺序可能不同，按 PTS 判断方向，按源位置确认命中。
+        last = self.last
+        if (last and last.track_id == frame.track_id and last.duration and
+                last.pts is not None and frame.pts is not None and
+                0 < frame.pts - last.pts <= self.MAX_ADVANCE * last.duration):
+            for _ in range(self.MAX_ADVANCE):
+                try:
+                    offset, preview = self.frames.send(stop)
+                except (StopIteration, ValueError, OSError):
+                    break
+                if offset is None or stop.is_set():
+                    break
+                self.remember(frame.track_id, offset, preview)
+                if offset == frame.offset:
+                    self.last = frame
+                    return preview
+
+        self.close_frames()
+        if stop.is_set():
+            return
+        self.frames = decode_frames(self.source, self.stamp, changes, frame, width, height, stop)
+        result = next(self.frames, None)
+        if result is None:
+            self.close_frames()
+            return
+        offset, preview = result
+        if self.stamp is not None and preview[0] == "video":
+            self.remember(frame.track_id, frame.offset, preview)
+            if offset is not None:
+                self.last = frame
+                return preview
+        self.close_frames()
+        return preview
+
+    def remember(self, track_id, offset, preview):
+        # 缓存的是缩放后的 RGB 数据，最多 16 帧、约 24 MiB。
+        limit = min(16, (24 * 1024 * 1024) // (3 * self.size[0] * self.size[1]))
+        self.cache[track_id, offset] = preview
+        self.cache.move_to_end((track_id, offset))
+        while len(self.cache) > limit:
+            self.cache.popitem(last=False)
 
 
 class HexEditDialog(simpledialog.Dialog):
@@ -674,7 +768,8 @@ class MP4ParserApp:
         self.active_frame = None
         self.preview_stop = self.preview_timer = None
         self.preview_photo = self.preview_audio = self.preview_scaled = None
-        self.jobs = ThreadPoolExecutor(max_workers=2)
+        self.save_jobs = ThreadPoolExecutor(max_workers=1)
+        self.preview_jobs = ThreadPoolExecutor(max_workers=1)
 
         # main frame
         self.main_frame = tk.Frame(self.root)
@@ -759,7 +854,8 @@ class MP4ParserApp:
         self.preview_status.pack(anchor="w", padx=5, pady=(0, 4))
         self.preview_raw = ttk.Label(self.frame_tab, font=("Courier", 9), wraplength=530)
         self.preview_raw.pack(side=tk.BOTTOM, anchor="w", pady=3)
-        self.preview_canvas = tk.Canvas(self.frame_tab, bg="#111923", highlightthickness=0, height=200)
+        self.preview_canvas = tk.Canvas(self.frame_tab, highlightthickness=0, height=200)
+        self.preview_background = self.preview_canvas.cget("background")
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
         self.preview_canvas.bind("<Configure>", self.resize_canvas)
         self.frame_tab.bind("<Configure>", self.resize_preview)
@@ -811,10 +907,12 @@ class MP4ParserApp:
                 self.tree.selection_set(roots[0])
         except (OSError, ValueError, RuntimeError) as error:
             messagebox.showerror("打开 MP4 失败", str(error), parent=self.root)
+        self.decoder = PreviewDecoder(source, self.stamp)
 
     def remove_trees(self):
         self.clear_preview()
-        self.jobs.shutdown(wait=False)
+        self.preview_jobs.shutdown(wait=False)
+        self.save_jobs.shutdown(wait=False)
         self.main_frame.destroy()
         if self.stream is None:
             return
@@ -1039,7 +1137,7 @@ class MP4ParserApp:
         self.saving = True
         self.update_actions()
         changes = self.changes
-        work = self.jobs.submit(save_media, self.source, self.stamp, changes, self.file_size, path)
+        work = self.save_jobs.submit(save_media, self.source, self.stamp, changes, self.file_size, path)
 
         def check_save():
             if not work.done():
@@ -1062,82 +1160,107 @@ class MP4ParserApp:
             return messagebox.askyesno("尚未另存", "放弃未保存的 mdat 修改并继续吗？", parent=self.root)
         return True
 
-    def clear_preview(self):
+    def cancel_preview(self):
         if self.preview_stop is not None:
             self.preview_stop.set()
             self.preview_stop = None
         if self.preview_timer is not None:
             self.main_frame.after_cancel(self.preview_timer)
             self.preview_timer = None
-        self.active_frame = None
+
+    def clear_preview_content(self, message=""):
         self.preview_canvas.delete("all")
+        self.preview_canvas.config(bg=self.preview_background)
         self.preview_photo = self.preview_audio = self.preview_scaled = None
+        self.preview_status.config(text=message)
+
+    def clear_preview(self):
+        self.cancel_preview()
+        if self.active_frame is not None:
+            self.preview_jobs.submit(self.decoder.close)
+        self.active_frame = None
+        self.clear_preview_content()
         self.preview_info.config(text="在 mdat 或 trun 中选中样本，查看画面或波形。")
-        self.preview_status.config(text="")
         self.preview_raw.config(text="")
 
     def request_preview(self, frame):
-        self.clear_preview()
+        # 切帧时只取消旧任务，保留画面或波形直到新预览就绪。
+        self.cancel_preview()
         self.active_frame = frame
         self.preview_info.config(text=frame.describe())
+        self.preview_raw.config(text="")
         if not self.edit_bounds():
-            self.preview_status.config(text="样本不在可用的 mdat 范围内，无法预览。")
+            self.clear_preview_content("样本不在可用的 mdat 范围内，无法预览。")
             return
         try:
             head = self.edited_bytes(frame.offset, min(frame.size, 24))
             self.preview_raw.config(text="样本开头    " + self.to_hex(head))
         except (OSError, ValueError) as error:
-            self.preview_status.config(text=str(error))
+            self.clear_preview_content(str(error))
             return
         track = next((t for t in self.tracks if t.trackID == frame.track_id), None)
         if track and track.encrypted:
-            self.preview_status.config(text="此轨道已加密，可在 Hex 页查看密文。")
+            self.clear_preview_content("此轨道已加密，可在 Hex 页查看密文。")
             return
         stop = self.preview_stop = Event()
-        self.preview_status.config(text="正在解码所选样本…")
+        has_preview = self.preview_photo is not None or self.preview_audio is not None
+        self.preview_status.config(text="正在解码，暂时显示上次预览…" if has_preview else "正在解码所选样本…")
 
         def start_decode():
             self.preview_timer = None
+            if self.preview_canvas.winfo_width() <= 1:
+                # 首次从 Hex 切入时，Notebook 可能还未分配画布尺寸。
+                self.preview_canvas.update_idletasks()
+                if stop.is_set():
+                    return
             width = max(160, self.preview_canvas.winfo_width() - 8)
             height = max(90, self.preview_canvas.winfo_height() - 8)
-            work = self.jobs.submit(decode_sample, self.source, self.stamp, self.changes,
-                                    frame, width, height, stop)
+            work = self.preview_jobs.submit(self.decoder.decode, self.changes, frame, width, height, stop)
 
             def check_preview():
                 self.preview_timer = None
                 if stop.is_set():
                     return
                 if not work.done():
-                    self.preview_timer = self.main_frame.after(40, check_preview)
+                    self.preview_timer = self.main_frame.after(5, check_preview)
                     return
                 try:
                     kind, title, content = work.result()
                     self.draw_preview(kind, content)
                     self.preview_status.config(text=title + (" · 已应用编辑" if self.changes else ""))
                 except Exception as error:
-                    self.preview_status.config(text=f"无法预览 · {error}")
+                    self.clear_preview_content(f"无法预览 · {error}")
             check_preview()
 
-        # 连续移动选择时，仅解码停留的那一帧。Tk 控件只在主线程更新。
-        self.preview_timer = self.main_frame.after(120, start_decode)
+        # 合并同一轮事件中的连续选择，等 Tk 完成布局后立即提交解码。
+        self.preview_timer = self.main_frame.after_idle(start_decode)
 
     def draw_preview(self, kind, content):
         if kind == "video":
             self.preview_photo = tk.PhotoImage(master=self.preview_canvas, data=content, format="PPM")
+            self.preview_audio = None
         else:
+            self.preview_photo = self.preview_scaled = None
             self.preview_audio = content
+        self.preview_canvas.config(bg="#111923")
         self.resize_canvas()
 
     def resize_canvas(self, event=None):
         canvas = self.preview_canvas
-        canvas.delete("all")
         w, h = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
         if self.preview_photo is not None:
             factor = max(1, (self.preview_photo.width() + w - 1) // w,
                          (self.preview_photo.height() + h - 1) // h)
-            self.preview_scaled = self.preview_photo.subsample(factor) if factor > 1 else self.preview_photo
-            canvas.create_image(w / 2, h / 2, image=self.preview_scaled)
+            scaled = self.preview_photo.subsample(factor) if factor > 1 else self.preview_photo
+            if canvas.find_withtag("video"):
+                canvas.itemconfigure("video", image=scaled)
+                canvas.coords("video", w / 2, h / 2)
+            else:
+                canvas.delete("all")
+                canvas.create_image(w / 2, h / 2, image=scaled, tags="video")
+            self.preview_scaled = scaled
         elif self.preview_audio is not None:
+            canvas.delete("all")
             content = self.preview_audio
             canvas.create_line(0, h / 2, w, h / 2, fill="#566578")
             if len(content) < 2:
