@@ -736,6 +736,23 @@ class HexEditDialog(simpledialog.Dialog):
         self.bind("<Control-Return>", self.ok)
 
 
+class PreviewText(tk.Text):
+    """按固定行数预留空间，长文本在控件内换行、滚动。"""
+    def __init__(self, parent, lines, font="TkDefaultFont"):
+        style = ttk.Style(parent)
+        super().__init__(parent, height=lines, width=1, wrap=tk.WORD, font=font,
+                         bg=style.lookup("TFrame", "background") or parent.winfo_toplevel()["bg"],
+                         fg=style.lookup("TLabel", "foreground") or "black",
+                         borderwidth=0, highlightthickness=0, padx=0, pady=0,
+                         state=tk.DISABLED, exportselection=False)
+
+    def set(self, text):
+        self.config(state=tk.NORMAL)
+        self.replace("1.0", tk.END, text)
+        self.yview_moveto(0)
+        self.config(state=tk.DISABLED)
+
+
 class MP4ParserApp:
 
     def __init__(self, root, source):
@@ -847,13 +864,13 @@ class MP4ParserApp:
         self.frame_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.hex_tab, text="Hex 数据")
         self.tabs.add(self.frame_tab, text="帧内容")
-        self.preview_info = ttk.Label(self.frame_tab, text="在 mdat 或 trun 中选中样本，查看画面或波形。",
-                                      wraplength=530, justify=tk.LEFT)
-        self.preview_info.pack(anchor="w", padx=5, pady=4)
-        self.preview_status = ttk.Label(self.frame_tab, wraplength=530, justify=tk.LEFT)
-        self.preview_status.pack(anchor="w", padx=5, pady=(0, 4))
-        self.preview_raw = ttk.Label(self.frame_tab, font=("Courier", 9), wraplength=530)
-        self.preview_raw.pack(side=tk.BOTTOM, anchor="w", pady=3)
+        self.preview_info = PreviewText(self.frame_tab, 2)
+        self.preview_info.set("在 mdat 或 trun 中选中样本，查看画面或波形。")
+        self.preview_info.pack(fill=tk.X, padx=5, pady=4)
+        self.preview_status = PreviewText(self.frame_tab, 1)
+        self.preview_status.pack(fill=tk.X, padx=5, pady=(0, 4))
+        self.preview_raw = PreviewText(self.frame_tab, 2, font=("Courier", 9))
+        self.preview_raw.pack(side=tk.BOTTOM, fill=tk.X, padx=5, pady=3)
         self.preview_canvas = tk.Canvas(self.frame_tab, highlightthickness=0, height=200)
         self.preview_background = self.preview_canvas.cget("background")
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
@@ -1172,7 +1189,7 @@ class MP4ParserApp:
         self.preview_canvas.delete("all")
         self.preview_canvas.config(bg=self.preview_background)
         self.preview_photo = self.preview_audio = self.preview_scaled = None
-        self.preview_status.config(text=message)
+        self.preview_status.set(message)
 
     def clear_preview(self):
         self.cancel_preview()
@@ -1180,21 +1197,21 @@ class MP4ParserApp:
             self.preview_jobs.submit(self.decoder.close)
         self.active_frame = None
         self.clear_preview_content()
-        self.preview_info.config(text="在 mdat 或 trun 中选中样本，查看画面或波形。")
-        self.preview_raw.config(text="")
+        self.preview_info.set("在 mdat 或 trun 中选中样本，查看画面或波形。")
+        self.preview_raw.set("")
 
     def request_preview(self, frame):
         # 切帧时只取消旧任务，保留画面或波形直到新预览就绪。
         self.cancel_preview()
         self.active_frame = frame
-        self.preview_info.config(text=frame.describe())
-        self.preview_raw.config(text="")
+        self.preview_info.set(frame.describe())
+        self.preview_raw.set("")
         if not self.edit_bounds():
             self.clear_preview_content("样本不在可用的 mdat 范围内，无法预览。")
             return
         try:
             head = self.edited_bytes(frame.offset, min(frame.size, 24))
-            self.preview_raw.config(text="样本开头    " + self.to_hex(head))
+            self.preview_raw.set("样本开头    " + self.to_hex(head))
         except (OSError, ValueError) as error:
             self.clear_preview_content(str(error))
             return
@@ -1204,7 +1221,7 @@ class MP4ParserApp:
             return
         stop = self.preview_stop = Event()
         has_preview = self.preview_photo is not None or self.preview_audio is not None
-        self.preview_status.config(text="正在解码，暂时显示上次预览…" if has_preview else "正在解码所选样本…")
+        self.preview_status.set("正在解码，暂时显示上次预览…" if has_preview else "正在解码所选样本…")
 
         def start_decode():
             self.preview_timer = None
@@ -1227,7 +1244,7 @@ class MP4ParserApp:
                 try:
                     kind, title, content = work.result()
                     self.draw_preview(kind, content)
-                    self.preview_status.config(text=title + (" · 已应用编辑" if self.changes else ""))
+                    self.preview_status.set(title + (" · 已应用编辑" if self.changes else ""))
                 except Exception as error:
                     self.clear_preview_content(f"无法预览 · {error}")
             check_preview()
@@ -1271,8 +1288,11 @@ class MP4ParserApp:
             canvas.create_line(*points, fill="#51d4c4", width=1.5)
 
     def resize_preview(self, event):
-        for label in (self.preview_status, self.preview_info, self.preview_raw):
-            label.config(wraplength=max(120, event.width - 12))
+        # 只根据面板宽度分配文字行数，切帧和解码状态更新不改变画布布局。
+        extra = 1 if event.width < 420 else 0
+        self.preview_info.config(height=2 + extra)
+        self.preview_status.config(height=1 + extra)
+        self.preview_raw.config(height=2 + extra)
 
     def move_hex(self, step):
         self.show_hex(self.hex_start, self.hex_size, self.hex_page + step)
